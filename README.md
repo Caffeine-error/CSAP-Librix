@@ -51,6 +51,17 @@ Requires Python 3.11+ and a MySQL 8 server for the intended deployment. For a qu
    py manage.py close_stale_visits
    ```
 
+## Prototype branch with sample data
+
+The `codex/prototype-sample-data` branch adds a demo dataset command without changing `main`. On a local development database, apply migrations and run:
+
+```powershell
+py manage.py migrate
+py manage.py seed_demo_data
+```
+
+The command creates fictional books, accounts, loans, a reservation, attendance records, a notice, and an announcement. It is additive and safe to run again: after the first seed, reruns do not change the sample records or passwords. For accounts created during the first run, the command prints unique temporary passwords once; save them for that local session. The demo accounts use reserved `example.test` email addresses. Do not run this command against production data.
+
 ## MySQL 8 setup
 
 Create a database and user using your institution’s normal database administration process. In `.env`, set `DB_ENGINE=mysql` and the `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, and `DB_PORT` values. Install a supported MySQL client build for your platform, then run the migration commands above. Never commit `.env` or credentials.

@@ -1,8 +1,10 @@
 from datetime import datetime, time, timedelta
 from io import BytesIO
+from io import StringIO
 from uuid import uuid4
 from django.core import signing
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.management import call_command
 from django.test import TestCase
 from django.utils import timezone
 from PIL import Image
@@ -148,6 +150,19 @@ class LibrixWorkflowTests(TestCase):
         response = self.client.get("/accounts/register/")
         self.assertEqual(response.status_code, 200)
         self.assertNotIn(self.course, response.context["courses"])
+
+    def test_demo_seed_command_creates_sample_workflows_once(self):
+        output = StringIO()
+        call_command("seed_demo_data", stdout=output)
+        self.assertEqual(Book.objects.filter(isbn__startswith="DEMO-LIBRIX-").count(), 3)
+        self.assertEqual(User.objects.filter(username__startswith="demo.").count(), 4)
+        self.assertTrue(Loan.objects.filter(status=Loan.Status.BORROWED, copy__barcode__startswith="DEMO-COPY-").exists())
+        self.assertTrue(Loan.objects.filter(status=Loan.Status.REQUESTED, book__isbn="DEMO-LIBRIX-002").exists())
+        self.assertTrue(Reservation.objects.filter(book__isbn="DEMO-LIBRIX-003", ready=True).exists())
+        self.assertTrue(Attendance.objects.filter(student__username="demo.visitor", time_out__isnull=True).exists())
+        initial_count = Book.objects.filter(isbn__startswith="DEMO-LIBRIX-").count()
+        call_command("seed_demo_data", stdout=StringIO())
+        self.assertEqual(Book.objects.filter(isbn__startswith="DEMO-LIBRIX-").count(), initial_count)
 
     def test_assistant_fallback_uses_actual_catalog_matches(self):
         self.client.force_login(self.student)

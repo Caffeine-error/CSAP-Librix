@@ -15,7 +15,7 @@ CSAP LIBRIX is a Django library management system starter for Colegio de San Ant
 - Superuser-only database backup and restore center. A pre-restore snapshot is created before a fixture restore.
 - Mobile-responsive interface using the supplied official assets.
 
-Email verification and SMS notifications are not included yet. Configurable fine-grained librarian permissions are available to administrators. Deployment to a public server still requires production configuration. Book cover files live in media storage and are not part of database JSON backups; back up the media directory separately.
+Verified email and opt-in email/SMS notice delivery are included. Configurable fine-grained librarian permissions are available to administrators. Deployment to a public server still requires production configuration. New ZIP backups include uploaded media; older JSON backups contain database records only.
 
 ## Local setup
 
@@ -71,7 +71,13 @@ Book images are stored in `MEDIA_ROOT/book_covers/`, separate from the official 
 
 Library staff can export attendance, circulation, student roster, and inventory reports as CSV or PDF from **Reports**. Administrators can correct visit times only with a reason; each correction is recorded in the audit history. Due notices and prior-day visit cleanup are available as management commands.
 
-Only a Django superuser with the Administrator role can access **Backups**. Backups are JSON fixtures stored under `private_backups/`, outside the public media route. Restore requires typing `RESTORE CSAP LIBRIX`, creates a pre-restore snapshot, and replaces database records. Back up uploaded covers separately; restoring a database fixture does not restore media files.
+Only a Django superuser with the Administrator role can access **Backups**. New backups are ZIP archives stored under `private_backups/`, outside the public media route, and include the database fixture plus uploaded media. Restore requires typing `RESTORE CSAP LIBRIX` and creates a pre-restore ZIP before replacing database records and media. Legacy JSON backups remain restorable but contain database records only, so restoring one leaves the current media folder unchanged.
+
+## Email and text notifications
+
+Student registration requires email verification before the student dashboard and library actions become available. Verification links expire after 24 hours. Local development uses Django's console email backend, which prints the link in the `runserver` terminal. For production, configure `EMAIL_BACKEND`, `EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_HOST_USER`, `EMAIL_HOST_PASSWORD`, TLS/SSL, and `DEFAULT_FROM_EMAIL` in the server environment.
+
+Users can opt in to email and/or SMS notices from **Notifications**. SMS requires a contact number and Twilio account settings (`SMS_PROVIDER=twilio`, `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, and `TWILIO_FROM_NUMBER`). Run `py manage.py deliver_notices` on a schedule (for example, every 5 minutes) to send recent notices. Delivery timestamps prevent duplicate sends. Email verification is sent immediately during registration; notice delivery runs separately.
 
 ## AI assistant
 

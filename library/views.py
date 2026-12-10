@@ -31,6 +31,8 @@ def home(request):
 @login_required
 def dashboard(request):
     role = request.user.role
+    if role == User.Role.STUDENT and not request.user.email_verified:
+        return render(request, "accounts/verify_email_pending.html")
     if role == User.Role.STUDENT and not request.user.approved: return render(request, "accounts/pending.html")
     today = timezone.localdate()
     if role in (User.Role.ADMIN, User.Role.LIBRARIAN):
@@ -99,7 +101,7 @@ def book_form(request, book_id=None):
 @login_required
 @require_POST
 def request_book(request, book_id):
-    if request.user.role != User.Role.STUDENT or not request.user.approved: raise PermissionDenied
+    if request.user.role != User.Role.STUDENT or not request.user.approved or not request.user.email_verified: raise PermissionDenied
     book = get_object_or_404(Book, pk=book_id, archived=False)
     if Loan.objects.filter(student=request.user, status__in=["requested", "borrowed"]).count() >= policy().max_active_loans:
         messages.info(request, "You already have an active request or loan. Please check with the library for your borrowing limit.")
@@ -150,7 +152,7 @@ def process_loan(request, loan_id, action):
 @login_required
 def attendance(request):
     if request.user.role == User.Role.STUDENT:
-        if not request.user.approved: raise PermissionDenied
+        if not request.user.approved or not request.user.email_verified: raise PermissionDenied
         history = Attendance.objects.filter(student=request.user).order_by("-time_in")[:30]
     else:
         staff_required(request.user, "can_scan_attendance"); history = Attendance.objects.select_related("student", "scanned_by").order_by("-time_in")[:50]
@@ -167,6 +169,7 @@ def attendance(request):
 @require_POST
 def scan_attendance(request):
     if request.user.role not in (User.Role.ADMIN, User.Role.LIBRARIAN, User.Role.STUDENT): raise PermissionDenied
+    if request.user.role == User.Role.STUDENT and not request.user.email_verified: raise PermissionDenied
     staff = request.user.role in (User.Role.ADMIN, User.Role.LIBRARIAN)
     if staff: staff_required(request.user, "can_scan_attendance")
     try:
@@ -180,7 +183,7 @@ def scan_attendance(request):
         if kind == "entrance" and request.user.role == User.Role.STUDENT:
             student = User.objects.get(pk=request.user.pk, role=User.Role.STUDENT, approved=True, is_active=True)
         elif kind == "student" and staff:
-            student = User.objects.get(pk=payload["uid"], role=User.Role.STUDENT, approved=True, is_active=True)
+            student = User.objects.get(pk=payload["uid"], role=User.Role.STUDENT, approved=True, email_verified=True, is_active=True)
         else: raise PermissionDenied
     except (signing.BadSignature, User.DoesNotExist, KeyError, ValueError):
         messages.error(request, "That QR is invalid or expired.")
@@ -207,7 +210,7 @@ def scan_attendance(request):
 
 @login_required
 def my_qr(request):
-    if request.user.role != User.Role.STUDENT or not request.user.approved: raise PermissionDenied
+    if request.user.role != User.Role.STUDENT or not request.user.approved or not request.user.email_verified: raise PermissionDenied
     from .qr import qr_data_url
     credential = AttendanceToken.objects.create(student=request.user, expires_at=timezone.now() + timedelta(minutes=10))
     token = signing.dumps({"uid": request.user.pk, "jti": str(credential.token_id)}, salt="student-qr")
@@ -215,7 +218,7 @@ def my_qr(request):
 
 @login_required
 def assistant(request):
-    if request.user.role != User.Role.STUDENT or not request.user.approved: raise PermissionDenied
+    if request.user.role != User.Role.STUDENT or not request.user.approved or not request.user.email_verified: raise PermissionDenied
     answer, question = None, ""
     history = ChatExchange.objects.filter(student=request.user).order_by("-created_at")[:8]
     if request.method == "POST":

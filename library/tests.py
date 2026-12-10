@@ -1,15 +1,23 @@
 from datetime import datetime, time, timedelta
-from io import BytesIO
+from io import BytesIO, StringIO
+from pathlib import Path
+import tempfile
 from uuid import uuid4
+import re
+import zipfile
+from django.core import mail
+from django.core.management import call_command
 from django.core import signing
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.utils import timezone
 from PIL import Image
 from accounts.models import Course, User
 from .models import (Announcement, Attendance, Book, BookCopy, Category, Loan, LibrarySchedule,
                      Notice, Reservation)
 from .services import get_library_status
+from .ops_views import (_create_backup, _read_backup, _rollback_media_swap,
+                        _stage_media_restore, _swap_media_root)
 
 class LibrixWorkflowTests(TestCase):
     def setUp(self):
@@ -34,6 +42,40 @@ class LibrixWorkflowTests(TestCase):
         self.assertEqual(response.status_code, 302)
         self.assertTrue(pending.approved)
         self.assertTrue(pending.notices.exists())
+
+    @override_settings(EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend")
+    def test_registration_requires_email_verification_before_student_dashboard(self):
+        response = self.client.post("/accounts/register/", {
+            "first_name": "New", "last_name": "Student", "student_id": "S-VERIFIED",
+            "email": "new.student@test.local", "course": self.course.pk,
+            "password": "test-pass-123", "confirm_password": "test-pass-123",
+        })
+        student = User.objects.get(username="S-VERIFIED")
+        self.assertRedirects(response, "/accounts/login/")
+        self.assertFalse(student.email_verified)
+        self.assertEqual(len(mail.outbox), 1)
+        self.client.force_login(student)
+        self.assertContains(self.client.get("/dashboard/"), "Verify your email")
+        self.client.logout()
+        verification_url = re.search(r"http://[^\s]+", mail.outbox[0].body).group(0)
+        verified = self.client.get(verification_url.replace("http://testserver", ""))
+        student.refresh_from_db()
+        self.assertRedirects(verified, "/accounts/login/")
+        self.assertTrue(student.email_verified)
+
+    @override_settings(EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend")
+    def test_notice_delivery_only_sends_opted_in_and_is_repeat_safe(self):
+        self.student.email_notifications = True
+        self.student.save(update_fields=["email_notifications"])
+        opted_out = Notice.objects.create(recipient=self.student_two, message="Opt-out notice")
+        notice = Notice.objects.create(recipient=self.student, message="Your book is ready")
+        call_command("deliver_notices", stdout=StringIO())
+        notice.refresh_from_db(); opted_out.refresh_from_db()
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIsNotNone(notice.email_sent_at)
+        self.assertIsNone(opted_out.email_sent_at)
+        call_command("deliver_notices", stdout=StringIO())
+        self.assertEqual(len(mail.outbox), 1)
 
     def test_book_cover_upload_and_student_write_permission(self):
         self.client.force_login(self.librarian)
@@ -154,4 +196,38 @@ class LibrixWorkflowTests(TestCase):
         response = self.client.post("/assistant/", {"question":"nursing"})
         self.assertEqual(response.status_code, 200)
         self.assertIn("Care in Practice", response.context["answer"])
+
+    def test_backup_includes_media_and_media_restore_can_roll_back(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary) / "project"
+            media = base / "media"
+            cover = media / "book_covers" / "sample-cover.png"
+            cover.parent.mkdir(parents=True)
+            cover.write_bytes(b"fictional-cover-bytes")
+            with override_settings(BASE_DIR=base, MEDIA_ROOT=media):
+                record = _create_backup(self.admin)
+                archive_path = base / "private_backups" / record.filename
+                self.assertTrue(record.filename.endswith(".zip"))
+                with zipfile.ZipFile(archive_path) as archive:
+                    self.assertIn("database.json", archive.namelist())
+                    self.assertEqual(archive.read("media/book_covers/sample-cover.png"), b"fictional-cover-bytes")
+                database_payload, media_entries = _read_backup(archive_path)
+                self.assertTrue(database_payload.startswith(b"["))
+                self.assertEqual(media_entries, ["media/book_covers/sample-cover.png"])
+
+                old_file = media / "keep-until-success.txt"
+                old_file.write_text("old media", encoding="utf-8")
+                stage = _stage_media_restore(archive_path, media_entries)
+                old_root = _swap_media_root(stage)
+                self.assertEqual((media / "book_covers" / "sample-cover.png").read_bytes(), b"fictional-cover-bytes")
+                self.assertFalse(old_file.exists())
+                _rollback_media_swap(old_root)
+                self.assertTrue(old_file.exists())
+
+                unsafe_archive = base / "private_backups" / "unsafe.zip"
+                with zipfile.ZipFile(unsafe_archive, "w") as archive:
+                    archive.writestr("database.json", "[]")
+                    archive.writestr("media/../outside.txt", "not allowed")
+                with self.assertRaises(ValueError):
+                    _read_backup(unsafe_archive)
 

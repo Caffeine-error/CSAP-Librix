@@ -1,11 +1,15 @@
 import csv
 import json
 import os
+import shutil
+import stat
+import tempfile
 import uuid
+import zipfile
 from django.db.models import Count
 from datetime import datetime, time, timedelta
 from io import BytesIO, StringIO
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
@@ -36,6 +40,22 @@ def notifications(request):
 
 @login_required
 @require_POST
+def notification_preferences(request):
+    wants_sms = request.POST.get("sms_notifications") == "on"
+    phone = request.POST.get("contact_number", "").strip()[:32]
+    if wants_sms and not phone:
+        messages.error(request, "Add a contact number before enabling text notifications.")
+        return redirect("notifications")
+    user = request.user
+    user.email_notifications = request.POST.get("email_notifications") == "on"
+    user.sms_notifications = wants_sms
+    user.contact_number = phone
+    user.save(update_fields=["email_notifications", "sms_notifications", "contact_number"])
+    messages.success(request, "Notification preferences saved.")
+    return redirect("notifications")
+
+@login_required
+@require_POST
 def mark_notices_read(request):
     request.user.notices.filter(read=False).update(read=True)
     messages.success(request, "Your notifications are marked as read.")
@@ -57,7 +77,7 @@ def reservations(request):
 
 @login_required
 def my_reservations(request):
-    if request.user.role != User.Role.STUDENT or not request.user.approved: raise PermissionDenied
+    if request.user.role != User.Role.STUDENT or not request.user.approved or not request.user.email_verified: raise PermissionDenied
     items = Reservation.objects.filter(student=request.user).select_related("book").order_by("-created_at")
     return render(request, "reservations.html", {"items": items, "student_view": True})
 
@@ -351,19 +371,106 @@ def _backup_dir():
     return path
 
 def _create_backup(actor):
-    name = f"csap-librix-{timezone.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}.json"
+    name = f"csap-librix-{timezone.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}.zip"
     target = _backup_dir() / name
     buffer = StringIO()
     call_command("dumpdata", format="json", indent=2, natural_foreign=True, natural_primary=True, exclude=["contenttypes", "sessions"], stdout=buffer)
-    payload = buffer.getvalue().encode("utf-8")
-    target.write_bytes(payload)
-    record = BackupRecord.objects.create(filename=name, created_by=actor, size_bytes=len(payload))
-    AuditLog.objects.create(actor=actor, action="database_backup_created", object_type="BackupRecord", object_id=str(record.pk), detail={"size_bytes":len(payload)})
+    database_payload = buffer.getvalue().encode("utf-8")
+    media_root = Path(settings.MEDIA_ROOT)
+    media_files = sorted(path for path in media_root.rglob("*") if path.is_file() and not path.is_symlink()) if media_root.exists() else []
+    temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+            archive.writestr("database.json", database_payload)
+            for media_file in media_files:
+                relative = media_file.relative_to(media_root).as_posix()
+                archive.write(media_file, f"media/{relative}")
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+    size_bytes = target.stat().st_size
+    record = BackupRecord.objects.create(filename=name, created_by=actor, size_bytes=size_bytes)
+    AuditLog.objects.create(actor=actor, action="database_backup_created", object_type="BackupRecord", object_id=str(record.pk), detail={"size_bytes":size_bytes,"media_files":len(media_files)})
     return record
 
 def _sync_backup_records():
-    for file in _backup_dir().glob("csap-librix-*.json"):
+    for file in [*_backup_dir().glob("csap-librix-*.json"), *_backup_dir().glob("csap-librix-*.zip")]:
         BackupRecord.objects.get_or_create(filename=file.name, defaults={"size_bytes":file.stat().st_size})
+
+def _read_backup(path):
+    if path.suffix.lower() != ".zip":
+        payload = path.read_bytes()
+        json.loads(payload.decode("utf-8"))
+        return payload, None
+
+    with zipfile.ZipFile(path, "r") as archive:
+        infos = archive.infolist()
+        names = [info.filename for info in infos]
+        if len(names) != len(set(names)) or names.count("database.json") != 1:
+            raise ValueError("The backup archive has duplicate paths or no database fixture.")
+        media_entries, expanded_bytes = [], 0
+        for info in infos:
+            name = info.filename
+            if name == "database.json":
+                continue
+            if name == "media/" and info.is_dir():
+                continue
+            if not name.startswith("media/") or "\\" in name or ":" in name:
+                raise ValueError("The backup archive contains an unexpected path.")
+            relative = PurePosixPath(name).parts[1:]
+            mode = info.external_attr >> 16
+            if not relative or PurePosixPath(name).is_absolute() or any(part in ("", ".", "..") for part in relative) or stat.S_ISLNK(mode):
+                raise ValueError("The backup archive contains an unsafe media path.")
+            if not info.is_dir():
+                expanded_bytes += info.file_size
+                if info.file_size > 50 * 1024 * 1024 or expanded_bytes > 2 * 1024 * 1024 * 1024:
+                    raise ValueError("The backup media exceeds safe restore limits.")
+                media_entries.append(name)
+        if archive.testzip() is not None:
+            raise ValueError("The backup archive failed its integrity check.")
+        database_payload = archive.read("database.json")
+        json.loads(database_payload.decode("utf-8"))
+        return database_payload, media_entries
+
+def _stage_media_restore(archive_path, media_entries):
+    media_root = Path(settings.MEDIA_ROOT).resolve()
+    media_root.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=".librix-media-restore-", dir=media_root.parent))
+    try:
+        with zipfile.ZipFile(archive_path, "r") as archive:
+            for name in media_entries:
+                relative = PurePosixPath(name).parts[1:]
+                target = stage.joinpath(*relative)
+                resolved = target.resolve()
+                if not resolved.is_relative_to(stage.resolve()):
+                    raise ValueError("The backup archive contains an unsafe media path.")
+                resolved.parent.mkdir(parents=True, exist_ok=True)
+                with archive.open(name, "r") as source, resolved.open("wb") as destination:
+                    shutil.copyfileobj(source, destination)
+        return stage
+    except Exception:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+
+def _swap_media_root(stage):
+    media_root = Path(settings.MEDIA_ROOT).resolve()
+    old_root = media_root.with_name(f".{media_root.name}.pre-restore-{uuid.uuid4().hex}")
+    moved_old = False
+    try:
+        if media_root.exists():
+            media_root.replace(old_root)
+            moved_old = True
+        stage.replace(media_root)
+    except Exception:
+        if moved_old and old_root.exists() and not media_root.exists():
+            old_root.replace(media_root)
+        raise
+    return old_root if moved_old else None
+
+def _rollback_media_swap(old_root):
+    media_root = Path(settings.MEDIA_ROOT).resolve()
+    if media_root.exists(): shutil.rmtree(media_root, ignore_errors=True)
+    if old_root and old_root.exists(): old_root.replace(media_root)
 
 @login_required
 def backup_center(request):
@@ -381,7 +488,8 @@ def download_backup(request, backup_id):
     path = _backup_dir() / record.filename
     if not path.is_file(): raise Http404
     AuditLog.objects.create(actor=request.user, action="database_backup_downloaded", object_type="BackupRecord", object_id=str(record.pk))
-    return FileResponse(path.open("rb"), as_attachment=True, filename=record.filename, content_type="application/json")
+    media_type = "application/zip" if path.suffix.lower() == ".zip" else "application/json"
+    return FileResponse(path.open("rb"), as_attachment=True, filename=record.filename, content_type=media_type)
 
 @login_required
 @require_POST
@@ -392,14 +500,41 @@ def restore_backup(request, backup_id):
     record = get_object_or_404(BackupRecord, pk=backup_id)
     path = _backup_dir() / record.filename
     if not path.is_file(): raise Http404
+    media_stage = None
     try:
-        with path.open("r", encoding="utf-8") as fixture: json.load(fixture)
-    except (ValueError, OSError): messages.error(request, "That backup file is invalid."); return redirect("backup_center")
-    _create_backup(request.user)
-    # Django fixtures are JSON, not executable archives. Keep a pre-restore snapshot for recovery.
-    call_command("flush", interactive=False)
-    call_command("loaddata", str(path), verbosity=0)
+        database_payload, media_entries = _read_backup(path)
+        if media_entries is not None: media_stage = _stage_media_restore(path, media_entries)
+    except (ValueError, OSError, zipfile.BadZipFile, UnicodeDecodeError):
+        messages.error(request, "That backup file is invalid or contains unsafe media paths.")
+        return redirect("backup_center")
+    fixture_path = path
+    temporary_fixture = None
+    old_media_root = None
+    media_swapped = False
+    if path.suffix.lower() == ".zip":
+        temporary_fixture = _backup_dir() / f".restore-{uuid.uuid4().hex}.json"
+        temporary_fixture.write_bytes(database_payload)
+        fixture_path = temporary_fixture
+    try:
+        _create_backup(request.user)
+        # Keep the pre-restore ZIP outside the transaction so it survives a failed restore.
+        with transaction.atomic():
+            call_command("flush", interactive=False)
+            call_command("loaddata", str(fixture_path), verbosity=0)
+            if media_stage is not None:
+                old_media_root = _swap_media_root(media_stage)
+                media_swapped = True
+                media_stage = None
+    except Exception:
+        if media_swapped: _rollback_media_swap(old_media_root)
+        messages.error(request, "Restore failed. The pre-restore backup is available for recovery.")
+        return redirect("backup_center")
+    finally:
+        if temporary_fixture: temporary_fixture.unlink(missing_ok=True)
+        if media_stage is not None: shutil.rmtree(media_stage, ignore_errors=True)
+    if old_media_root: shutil.rmtree(old_media_root, ignore_errors=True)
     _sync_backup_records()
     AuditLog.objects.create(actor=None, action="database_restored", object_type="BackupRecord", object_id=str(record.pk), detail={"initiated_by":request.user.username})
-    messages.success(request, "Database restored. Sign in again if your session ended.")
+    message = "Database and uploaded media restored." if path.suffix.lower() == ".zip" else "Database restored from a legacy JSON backup; uploaded media was left unchanged."
+    messages.success(request, f"{message} Sign in again if your session ended.")
     return redirect("login")

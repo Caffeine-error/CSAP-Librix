@@ -1,5 +1,6 @@
 from django.contrib.auth.models import AbstractUser
 from django.db import models
+import uuid
 class Course(models.Model):
     name = models.CharField(max_length=160, unique=True)
     active = models.BooleanField(default=True)
@@ -17,6 +18,10 @@ class User(AbstractUser):
     year_level = models.PositiveSmallIntegerField(null=True, blank=True)
     course = models.ForeignKey(Course, null=True, blank=True, on_delete=models.SET_NULL, related_name="students")
     approved = models.BooleanField(default=False, db_index=True)
+    email_verified = models.BooleanField(default=True)
+    email_verification_nonce = models.UUIDField(default=uuid.uuid4, editable=False)
+    email_notifications = models.BooleanField(default=False)
+    sms_notifications = models.BooleanField(default=False)
     can_manage_books = models.BooleanField(default=True)
     can_process_circulation = models.BooleanField(default=True)
     can_scan_attendance = models.BooleanField(default=True)

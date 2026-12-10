@@ -95,6 +95,8 @@ class Notice(models.Model):
     message = models.CharField(max_length=240)
     created_at = models.DateTimeField(auto_now_add=True)
     read = models.BooleanField(default=False)
+    email_sent_at = models.DateTimeField(null=True, blank=True)
+    sms_sent_at = models.DateTimeField(null=True, blank=True)
 
 class Announcement(models.Model):
     title = models.CharField(max_length=160)

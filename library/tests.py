@@ -5,6 +5,7 @@ import tempfile
 from uuid import uuid4
 import re
 import zipfile
+from unittest.mock import Mock, patch
 from django.core import mail
 from django.core.management import call_command
 from django.core import signing
@@ -76,6 +77,36 @@ class LibrixWorkflowTests(TestCase):
         self.assertIsNone(opted_out.email_sent_at)
         call_command("deliver_notices", stdout=StringIO())
         self.assertEqual(len(mail.outbox), 1)
+
+    @override_settings(SMS_PROVIDER="textbee", TEXTBEE_API_KEY="test-key", TEXTBEE_DEVICE_ID="device-123")
+    @patch("library.management.commands.deliver_notices.urlopen")
+    def test_textbee_sms_uses_api_key_device_and_idempotency_key(self, urlopen):
+        import json
+
+        self.student.sms_notifications = True
+        self.student.contact_number = "+639171234567"
+        self.student.save(update_fields=["sms_notifications", "contact_number"])
+        notice = Notice.objects.create(recipient=self.student, message="Your book is ready")
+        response = Mock()
+        response.status = 200
+        response.read.return_value = json.dumps({"data": {"success": True, "smsBatchId": "batch-123"}}).encode()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        urlopen.return_value = response
+
+        call_command("deliver_notices", stdout=StringIO())
+
+        notice.refresh_from_db()
+        self.assertIsNotNone(notice.sms_sent_at)
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.full_url, "https://api.textbee.dev/api/v1/gateway/send-sms")
+        self.assertEqual(request.get_header("X-api-key"), "test-key")
+        self.assertEqual(request.get_header("Idempotency-key"), f"librix-notice-{notice.pk}")
+        self.assertEqual(json.loads(request.data), {
+            "recipients": ["+639171234567"], "message": "Your book is ready", "deviceId": "device-123"
+        })
+        call_command("deliver_notices", stdout=StringIO())
+        self.assertEqual(urlopen.call_count, 1)
 
     def test_book_cover_upload_and_student_write_permission(self):
         self.client.force_login(self.librarian)

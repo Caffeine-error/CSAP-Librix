@@ -1,4 +1,4 @@
-import base64
+import json
 from datetime import timedelta
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -42,7 +42,7 @@ class Command(BaseCommand):
                     skipped += 1
                 else:
                     try:
-                        self._send_sms(user.contact_number, notice.message)
+                        self._send_sms(notice.pk, user.contact_number, notice.message)
                         notice.sms_sent_at = timezone.now()
                         sent_sms += 1
                     except Exception:
@@ -56,23 +56,29 @@ class Command(BaseCommand):
     @staticmethod
     def _sms_ready():
         return bool(
-            settings.SMS_PROVIDER == "twilio"
-            and settings.TWILIO_ACCOUNT_SID
-            and settings.TWILIO_AUTH_TOKEN
-            and settings.TWILIO_FROM_NUMBER
+            settings.SMS_PROVIDER == "textbee"
+            and settings.TEXTBEE_API_KEY
         )
 
     @staticmethod
-    def _send_sms(to_number, message):
-        sid = settings.TWILIO_ACCOUNT_SID
-        auth = base64.b64encode(f"{sid}:{settings.TWILIO_AUTH_TOKEN}".encode()).decode()
-        body = urlencode({"To": to_number, "From": settings.TWILIO_FROM_NUMBER, "Body": message[:1500]}).encode()
+    def _send_sms(notice_id, to_number, message):
+        payload = {"recipients": [to_number], "message": message[:8000]}
+        if settings.TEXTBEE_DEVICE_ID:
+            payload["deviceId"] = settings.TEXTBEE_DEVICE_ID
+        body = json.dumps(payload).encode()
         request = Request(
-            f"https://api.twilio.com/2010-04-01/Accounts/{sid}/Messages.json",
+            f"{settings.TEXTBEE_API_BASE_URL}/gateway/send-sms",
             data=body,
-            headers={"Authorization": f"Basic {auth}", "Content-Type": "application/x-www-form-urlencoded"},
+            headers={
+                "x-api-key": settings.TEXTBEE_API_KEY,
+                "Content-Type": "application/json",
+                "Idempotency-Key": f"librix-notice-{notice_id}",
+            },
             method="POST",
         )
         with urlopen(request, timeout=20) as response:
             if not 200 <= response.status < 300:
-                raise RuntimeError("SMS provider rejected the message")
+                raise RuntimeError("TextBee rejected the message")
+            result = json.loads(response.read())
+            if not result.get("data", {}).get("success"):
+                raise RuntimeError("TextBee did not accept the message")

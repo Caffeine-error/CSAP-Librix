@@ -77,7 +77,7 @@ Only a Django superuser with the Administrator role can access **Backups**. New 
 
 Student registration requires email verification before the student dashboard and library actions become available. Verification links expire after 24 hours. Local development uses Django's console email backend, which prints the link in the `runserver` terminal. For production, configure `EMAIL_BACKEND`, `EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_HOST_USER`, `EMAIL_HOST_PASSWORD`, TLS/SSL, and `DEFAULT_FROM_EMAIL` in the server environment.
 
-Users can opt in to email and/or SMS notices from **Notifications**. SMS requires a contact number and Twilio account settings (`SMS_PROVIDER=twilio`, `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, and `TWILIO_FROM_NUMBER`). Run `py manage.py deliver_notices` on a schedule (for example, every 5 minutes) to send recent notices. Delivery timestamps prevent duplicate sends. Email verification is sent immediately during registration; notice delivery runs separately.
+Users can opt in to email and/or SMS notices from **Notifications**. SMS uses TextBee and requires `TEXTBEE_API_KEY` plus a registered Android phone running TextBee with SMS permission; set `TEXTBEE_DEVICE_ID` only when selecting a specific device. The phone needs to stay online. Run `py manage.py deliver_notices` on a schedule (for example, every 5 minutes) to send recent notices. Requests use TextBee idempotency keys and delivery timestamps to avoid duplicate sends on normal retries. A successful API response means TextBee queued the message, not that the handset received it. Email verification is sent immediately during registration; notice delivery runs separately.
 
 ## AI assistant
 
